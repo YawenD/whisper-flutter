@@ -60,6 +60,8 @@ class WhisperLiveTranscriber {
     this.enablePartialResults = false,
     this.partialInterval = const Duration(milliseconds: 1200),
     this.maxBacklog = const Duration(seconds: 60),
+    this.minBatchDuration = Duration.zero,
+    this.flushAfterSilence = const Duration(seconds: 2),
     this.onTranscription,
   }) : _methodChannel = whisper ?? WhisperMethodChannel(),
        _recordAdapter = recordAdapter ?? RecordAdapter(),
@@ -69,6 +71,28 @@ class WhisperLiveTranscriber {
         language,
         'language',
         'Expected a whisper language code such as "fr", "en" or "auto"',
+      );
+    }
+    if (minBatchDuration.isNegative ||
+        _samplesOf(minBatchDuration) > _maxBatchSamples) {
+      throw ArgumentError.value(
+        minBatchDuration,
+        'minBatchDuration',
+        'Expected between 0 and 28 s',
+      );
+    }
+    if (flushAfterSilence <= Duration.zero) {
+      throw ArgumentError.value(
+        flushAfterSilence,
+        'flushAfterSilence',
+        'Expected a positive duration',
+      );
+    }
+    if (minBatchDuration > maxBacklog) {
+      throw ArgumentError.value(
+        minBatchDuration,
+        'minBatchDuration',
+        'Held speech would be dropped: keep it below maxBacklog',
       );
     }
   }
@@ -106,6 +130,17 @@ class WhisperLiveTranscriber {
   /// [WhisperBacklogException].
   final Duration maxBacklog;
 
+  /// Speech is held until this much has accumulated, then sent at the next
+  /// end of speech detected by the VAD: the engine gets longer passages,
+  /// never a sentence cut in half. Zero (default) sends every segment as soon
+  /// as it ends. Final transcripts come up to this much later; with
+  /// [enablePartialResults], partials cover the held speech meanwhile.
+  final Duration minBatchDuration;
+
+  /// Held speech (see [minBatchDuration]) is sent anyway once nobody has
+  /// spoken for this long, so a short last sentence is not left waiting.
+  final Duration flushAfterSilence;
+
   /// Diagnostics hook called for every final inference, including the
   /// transcripts dropped by the [hallucinationFilter].
   final void Function(WhisperTranscription result, bool dropped)?
@@ -129,6 +164,9 @@ class WhisperLiveTranscriber {
   bool _disposed = false;
   WhisperEngineSpec? _engineSpec;
 
+  late final int _minBatchSamples = _samplesOf(minBatchDuration);
+  late final int _silenceSamples = _samplesOf(flushAfterSilence);
+
   late final SpeechQueue _queue = SpeechQueue(
     maxBatchSamples: _maxBatchSamples,
     mergeGapSamples: _mergeGapSamples,
@@ -142,23 +180,43 @@ class WhisperLiveTranscriber {
   /// VAD positions are relative to it. Null until then.
   int? _vadOrigin;
   Future<void>? _pump;
+
+  /// Stopping: everything held is sent, whatever its length.
+  bool _flushing = false;
+
+  /// [_clock] when the VAD last heard speech.
+  int _lastSpeech = 0;
+
+  /// Sends held speech when the recorder stops delivering audio without
+  /// closing its stream (audio interruption): the silence rule above only
+  /// runs on incoming chunks.
+  Timer? _heldTimer;
+  final Stopwatch _sinceChunk = Stopwatch();
+
+  /// No audio for [flushAfterSilence] while speech was held: send it all.
+  bool _stalled = false;
   Future<void>? _partialInFlight;
   DateTime _lastPartial = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Span of the last partial, not redone while the speech has not changed.
+  (int, int)? _lastPartialSpan;
   int _utterance = 0;
 
   /// Final transcripts, one per speech segment (or merged segments).
   /// Broadcast stream, valid for the whole life of the transcriber.
   Stream<String> get transcripts => _transcripts.stream;
 
-  /// Provisional transcripts of the sentence in progress (only when
-  /// [enablePartialResults]). Each one supersedes the previous; the next
+  /// Provisional transcripts of the sentence in progress, preceded by the
+  /// speech held for the next batch (see [minBatchDuration]), only when
+  /// [enablePartialResults]. Each one supersedes the previous; the next
   /// final transcript supersedes them all.
   Stream<String> get partialTranscripts => _partials.stream;
 
   /// Same as [transcripts], with the span of audio each one covers.
   Stream<TimedTranscript> get timedTranscripts => _timedTranscripts.stream;
 
-  /// Same as [partialTranscripts], with the span of the speech in progress.
+  /// Same as [partialTranscripts], with the span it covers (from the oldest
+  /// held speech to the speech in progress).
   Stream<TimedTranscript> get timedPartialTranscripts => _timedPartials.stream;
 
   bool get isListening => _state == _State.listening;
@@ -221,6 +279,11 @@ class WhisperLiveTranscriber {
       _vadAdapter.reset();
       _vadOrigin = null;
       _queue.clear();
+      _flushing = false;
+      _stalled = false;
+      _cancelHeldTimer();
+      _lastSpeech = 0;
+      _lastPartialSpan = null;
       _clock = 0;
       _captureEnabled = true;
 
@@ -323,6 +386,7 @@ class WhisperLiveTranscriber {
     if (_state != _State.listening) return;
     _state = _State.stopping;
     _captureEnabled = false;
+    _cancelHeldTimer();
 
     await _recordSubscription?.cancel();
     _recordSubscription = null;
@@ -334,12 +398,14 @@ class WhisperLiveTranscriber {
 
     if (_vadReady) {
       // Force out the speech in progress so the last words are not dropped.
+      _flushing = true;
       final origin = _vadOrigin ?? _clock;
       for (final segment in _vadAdapter.flush()) {
         _enqueue(segment, origin);
       }
       // flush() resets the detector.
       _vadOrigin = null;
+      if (_queue.isNotEmpty) _pump ??= _runPump();
       await _drain();
     } else {
       await _transcribeBuffered();
@@ -364,7 +430,14 @@ class WhisperLiveTranscriber {
     // Every received sample moves the clock, ignored or not, so positions
     // match the captured audio.
     _clock += chunk.length ~/ 2;
-    if (!_captureEnabled) return;
+    _sinceChunk
+      ..reset()
+      ..start();
+    _stalled = false;
+    if (!_captureEnabled) {
+      _maybeSendHeld();
+      return;
+    }
 
     if (!_vadReady) {
       // No VAD: accumulate everything natively, transcribed at stop.
@@ -377,11 +450,15 @@ class WhisperLiveTranscriber {
     // VAD runs synchronously on every chunk, whatever Whisper is doing.
     final origin = _vadOrigin ??= at;
     final segments = _vadAdapter.acceptPcm16(chunk);
-    if (segments.isNotEmpty) {
-      for (final segment in segments) {
-        _enqueue(segment, origin);
-      }
-    } else if (enablePartialResults) {
+    if (segments.isNotEmpty || _vadAdapter.currentSpeechStart != null) {
+      _lastSpeech = _clock;
+    }
+    for (final segment in segments) {
+      _enqueue(segment, origin);
+    }
+    _maybeSendHeld();
+    if (_queue.isNotEmpty && _pump == null) _heldTimer ??= _armHeldTimer();
+    if (segments.isEmpty && enablePartialResults) {
       _maybeTranscribePartial();
     }
   }
@@ -396,20 +473,65 @@ class WhisperLiveTranscriber {
       _transcripts.addError(WhisperBacklogException(dropped / _sampleRate));
     }
 
-    _pump ??= _runPump();
+    if (_batchReady) _pump ??= _runPump();
+  }
+
+  /// Whether the queued speech should go to the engine now.
+  bool get _batchReady =>
+      _queue.isNotEmpty &&
+      (_flushing ||
+          _stalled ||
+          _queue.isReady(
+            now: _clock,
+            // currentSpeech copies the buffer: the start is enough here.
+            speaking: _vadAdapter.currentSpeechStart != null,
+            minSamples: _minBatchSamples,
+            silenceSamples: _silenceSamples,
+            lastSpeech: _lastSpeech,
+          ));
+
+  /// Sends held speech after [flushAfterSilence] without speech.
+  void _maybeSendHeld() {
+    if (_pump != null || !_batchReady) return;
+    _pump = _runPump();
+  }
+
+  Timer _armHeldTimer([Duration? after]) =>
+      Timer(after ?? flushAfterSilence, _onHeldTimer);
+
+  void _onHeldTimer() {
+    _heldTimer = null;
+    if (_state != _State.listening || _queue.isEmpty || _pump != null) return;
+    final quiet = _sinceChunk.elapsed;
+    if (quiet < flushAfterSilence) {
+      // Audio still flows: the silence rule handles it; check again later.
+      _heldTimer = _armHeldTimer(flushAfterSilence - quiet);
+      return;
+    }
+    _stalled = true;
+    _pump = _runPump();
+  }
+
+  void _cancelHeldTimer() {
+    _heldTimer?.cancel();
+    _heldTimer = null;
   }
 
   Future<void> _runPump() async {
     try {
       // Let a partial inference finish first: the worker is sequential anyway.
       await _partialInFlight;
-      while (_queue.isNotEmpty) {
+      while (_batchReady) {
         await _transcribeFinal(_queue.take());
       }
     } finally {
       // Cleared in the same synchronous step as the final empty-queue check,
       // so a segment enqueued right after always starts a new pump.
       _pump = null;
+      // Speech left held (below the minimum) must not wait on audio alone.
+      if (_state == _State.listening && _queue.isNotEmpty) {
+        _heldTimer ??= _armHeldTimer();
+      }
     }
   }
 
@@ -464,26 +586,38 @@ class WhisperLiveTranscriber {
     if (_pump != null || _partialInFlight != null) return;
     final now = DateTime.now();
     if (now.difference(_lastPartial) < partialInterval) return;
-    final speech = _vadAdapter.currentSpeech;
-    final speechStart = _vadAdapter.currentSpeechStart;
     final origin = _vadOrigin;
-    if (speech == null || speechStart == null || origin == null) return;
-    if (speech.length < _sampleRate) return;
-    final start = origin + speechStart;
+    final current = _vadAdapter.currentSpeech;
+    final currentStart = _vadAdapter.currentSpeechStart;
+    // The held speech (see minBatchDuration) and the sentence in progress:
+    // the partial stands for everything the next final will cover.
+    final pending = _queue.preview(
+      current == null || currentStart == null || origin == null
+          ? null
+          : QueuedSpeech(current, origin + currentStart),
+    );
+    if (pending == null || pending.samples.length < _sampleRate) return;
+    final span = (pending.start, pending.end);
+    if (span == _lastPartialSpan) {
+      // Nothing new: wait a full interval before building a preview again.
+      _lastPartial = now;
+      return;
+    }
     final worker = _worker;
     if (worker == null) return;
 
     _lastPartial = now;
+    _lastPartialSpan = span;
     final utterance = _utterance;
     _partialInFlight = () async {
       try {
-        final result = await worker.transcribe(speech);
+        final result = await worker.transcribe(pending.samples);
         // Ignore it when the sentence ended meanwhile (the final wins).
         if (utterance == _utterance &&
             !_partials.isClosed &&
             !hallucinationFilter.isHallucination(result.text, result.stats)) {
           _partials.add(result.text);
-          _timedPartials.add(_timed(result.text, start, start + speech.length));
+          _timedPartials.add(_timed(result.text, pending.start, pending.end));
         }
       } catch (_) {
         // Partial results are best effort.
@@ -495,6 +629,9 @@ class WhisperLiveTranscriber {
 
   static TimedTranscript _timed(String text, int start, int end) =>
       TimedTranscript(text, _duration(start), _duration(end));
+
+  static int _samplesOf(Duration d) =>
+      d.inMicroseconds * _sampleRate ~/ 1000000;
 
   static Duration _duration(int samples) =>
       Duration(microseconds: samples * 1000000 ~/ _sampleRate);
