@@ -68,16 +68,22 @@ class SpeechQueue {
 
   /// Whether the queued speech should go to the engine at [now] (in samples
   /// since listening started): once [minSamples] of speech are waiting (the
-  /// segments are complete, so no sentence is cut), or after [silenceSamples]
-  /// without speech when less is waiting. [speaking]: speech in progress.
+  /// segments are complete, so no sentence is cut), or, with less waiting,
+  /// after [silenceSamples] without speech. [speaking]: speech in progress;
+  /// [lastSpeech]: when speech was last heard, queued or not (a sentence
+  /// still being formed counts, even if the detector briefly lost it).
   bool isReady({
     required int now,
     required bool speaking,
     required int minSamples,
     required int silenceSamples,
-  }) =>
-      isNotEmpty &&
-      (_samples >= minSamples || (!speaking && now - end >= silenceSamples));
+    int lastSpeech = 0,
+  }) {
+    if (isEmpty) return false;
+    if (_samples >= minSamples) return true;
+    final quietSince = lastSpeech > end ? lastSpeech : end;
+    return !speaking && now - quietSince >= silenceSamples;
+  }
 
   /// Takes the oldest segments, merged up to [maxBatchSamples]. The batch
   /// spans from the first segment's start to the last one's end; its samples

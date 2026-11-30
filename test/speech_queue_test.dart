@@ -104,6 +104,31 @@ void main() {
       expect(ready(q, now: 80), isTrue); // 50
     });
 
+    test('the silence counts from the last speech heard', () {
+      final q = queue()..add(speech(0, 30));
+      // Speech heard at 60, not yet a segment (detector lost it briefly).
+      expect(
+        q.isReady(
+          now: 100,
+          speaking: false,
+          minSamples: 100,
+          silenceSamples: 50,
+          lastSpeech: 60,
+        ),
+        isFalse,
+      );
+      expect(
+        q.isReady(
+          now: 110,
+          speaking: false,
+          minSamples: 100,
+          silenceSamples: 50,
+          lastSpeech: 60,
+        ),
+        isTrue,
+      );
+    });
+
     test('speech in progress keeps it held', () {
       final q = queue()..add(speech(0, 30));
       expect(ready(q, now: 500, speaking: true), isFalse);

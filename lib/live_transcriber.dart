@@ -81,6 +81,13 @@ class WhisperLiveTranscriber {
         'Expected between 0 and 28 s',
       );
     }
+    if (minBatchDuration > maxBacklog) {
+      throw ArgumentError.value(
+        minBatchDuration,
+        'minBatchDuration',
+        'Held speech would be dropped: keep it below maxBacklog',
+      );
+    }
   }
 
   static final RegExp _languagePattern = RegExp(r'^(auto|[a-z]{2,3})$');
@@ -169,6 +176,9 @@ class WhisperLiveTranscriber {
 
   /// Stopping: everything held is sent, whatever its length.
   bool _flushing = false;
+
+  /// [_clock] when the VAD last heard speech.
+  int _lastSpeech = 0;
   Future<void>? _partialInFlight;
   DateTime _lastPartial = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -252,6 +262,7 @@ class WhisperLiveTranscriber {
       _vadOrigin = null;
       _queue.clear();
       _flushing = false;
+      _lastSpeech = 0;
       _lastPartialSpan = null;
       _clock = 0;
       _captureEnabled = true;
@@ -398,8 +409,10 @@ class WhisperLiveTranscriber {
     // Every received sample moves the clock, ignored or not, so positions
     // match the captured audio.
     _clock += chunk.length ~/ 2;
-    _maybeSendHeld();
-    if (!_captureEnabled) return;
+    if (!_captureEnabled) {
+      _maybeSendHeld();
+      return;
+    }
 
     if (!_vadReady) {
       // No VAD: accumulate everything natively, transcribed at stop.
@@ -412,11 +425,14 @@ class WhisperLiveTranscriber {
     // VAD runs synchronously on every chunk, whatever Whisper is doing.
     final origin = _vadOrigin ??= at;
     final segments = _vadAdapter.acceptPcm16(chunk);
-    if (segments.isNotEmpty) {
-      for (final segment in segments) {
-        _enqueue(segment, origin);
-      }
-    } else if (enablePartialResults) {
+    if (segments.isNotEmpty || _vadAdapter.currentSpeechStart != null) {
+      _lastSpeech = _clock;
+    }
+    for (final segment in segments) {
+      _enqueue(segment, origin);
+    }
+    _maybeSendHeld();
+    if (segments.isEmpty && enablePartialResults) {
       _maybeTranscribePartial();
     }
   }
@@ -444,6 +460,7 @@ class WhisperLiveTranscriber {
             speaking: _vadAdapter.currentSpeechStart != null,
             minSamples: _minBatchSamples,
             silenceSamples: _silenceSamples,
+            lastSpeech: _lastSpeech,
           ));
 
   /// Sends held speech after [flushAfterSilence] without speech.
