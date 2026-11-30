@@ -81,6 +81,13 @@ class WhisperLiveTranscriber {
         'Expected between 0 and 28 s',
       );
     }
+    if (flushAfterSilence <= Duration.zero) {
+      throw ArgumentError.value(
+        flushAfterSilence,
+        'flushAfterSilence',
+        'Expected a positive duration',
+      );
+    }
     if (minBatchDuration > maxBacklog) {
       throw ArgumentError.value(
         minBatchDuration,
@@ -179,6 +186,15 @@ class WhisperLiveTranscriber {
 
   /// [_clock] when the VAD last heard speech.
   int _lastSpeech = 0;
+
+  /// Sends held speech when the recorder stops delivering audio without
+  /// closing its stream (audio interruption): the silence rule above only
+  /// runs on incoming chunks.
+  Timer? _heldTimer;
+  final Stopwatch _sinceChunk = Stopwatch();
+
+  /// No audio for [flushAfterSilence] while speech was held: send it all.
+  bool _stalled = false;
   Future<void>? _partialInFlight;
   DateTime _lastPartial = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -190,15 +206,17 @@ class WhisperLiveTranscriber {
   /// Broadcast stream, valid for the whole life of the transcriber.
   Stream<String> get transcripts => _transcripts.stream;
 
-  /// Provisional transcripts of the sentence in progress (only when
-  /// [enablePartialResults]). Each one supersedes the previous; the next
+  /// Provisional transcripts of the sentence in progress, preceded by the
+  /// speech held for the next batch (see [minBatchDuration]), only when
+  /// [enablePartialResults]. Each one supersedes the previous; the next
   /// final transcript supersedes them all.
   Stream<String> get partialTranscripts => _partials.stream;
 
   /// Same as [transcripts], with the span of audio each one covers.
   Stream<TimedTranscript> get timedTranscripts => _timedTranscripts.stream;
 
-  /// Same as [partialTranscripts], with the span of the speech in progress.
+  /// Same as [partialTranscripts], with the span it covers (from the oldest
+  /// held speech to the speech in progress).
   Stream<TimedTranscript> get timedPartialTranscripts => _timedPartials.stream;
 
   bool get isListening => _state == _State.listening;
@@ -262,6 +280,8 @@ class WhisperLiveTranscriber {
       _vadOrigin = null;
       _queue.clear();
       _flushing = false;
+      _stalled = false;
+      _cancelHeldTimer();
       _lastSpeech = 0;
       _lastPartialSpan = null;
       _clock = 0;
@@ -366,6 +386,7 @@ class WhisperLiveTranscriber {
     if (_state != _State.listening) return;
     _state = _State.stopping;
     _captureEnabled = false;
+    _cancelHeldTimer();
 
     await _recordSubscription?.cancel();
     _recordSubscription = null;
@@ -409,6 +430,10 @@ class WhisperLiveTranscriber {
     // Every received sample moves the clock, ignored or not, so positions
     // match the captured audio.
     _clock += chunk.length ~/ 2;
+    _sinceChunk
+      ..reset()
+      ..start();
+    _stalled = false;
     if (!_captureEnabled) {
       _maybeSendHeld();
       return;
@@ -432,6 +457,7 @@ class WhisperLiveTranscriber {
       _enqueue(segment, origin);
     }
     _maybeSendHeld();
+    if (_queue.isNotEmpty && _pump == null) _heldTimer ??= _armHeldTimer();
     if (segments.isEmpty && enablePartialResults) {
       _maybeTranscribePartial();
     }
@@ -454,6 +480,7 @@ class WhisperLiveTranscriber {
   bool get _batchReady =>
       _queue.isNotEmpty &&
       (_flushing ||
+          _stalled ||
           _queue.isReady(
             now: _clock,
             // currentSpeech copies the buffer: the start is enough here.
@@ -469,6 +496,27 @@ class WhisperLiveTranscriber {
     _pump = _runPump();
   }
 
+  Timer _armHeldTimer([Duration? after]) =>
+      Timer(after ?? flushAfterSilence, _onHeldTimer);
+
+  void _onHeldTimer() {
+    _heldTimer = null;
+    if (_state != _State.listening || _queue.isEmpty || _pump != null) return;
+    final quiet = _sinceChunk.elapsed;
+    if (quiet < flushAfterSilence) {
+      // Audio still flows: the silence rule handles it; check again later.
+      _heldTimer = _armHeldTimer(flushAfterSilence - quiet);
+      return;
+    }
+    _stalled = true;
+    _pump = _runPump();
+  }
+
+  void _cancelHeldTimer() {
+    _heldTimer?.cancel();
+    _heldTimer = null;
+  }
+
   Future<void> _runPump() async {
     try {
       // Let a partial inference finish first: the worker is sequential anyway.
@@ -480,6 +528,10 @@ class WhisperLiveTranscriber {
       // Cleared in the same synchronous step as the final empty-queue check,
       // so a segment enqueued right after always starts a new pump.
       _pump = null;
+      // Speech left held (below the minimum) must not wait on audio alone.
+      if (_state == _State.listening && _queue.isNotEmpty) {
+        _heldTimer ??= _armHeldTimer();
+      }
     }
   }
 
@@ -546,7 +598,11 @@ class WhisperLiveTranscriber {
     );
     if (pending == null || pending.samples.length < _sampleRate) return;
     final span = (pending.start, pending.end);
-    if (span == _lastPartialSpan) return;
+    if (span == _lastPartialSpan) {
+      // Nothing new: wait a full interval before building a preview again.
+      _lastPartial = now;
+      return;
+    }
     final worker = _worker;
     if (worker == null) return;
 
