@@ -40,6 +40,12 @@ class SpeechQueue {
   bool get isEmpty => _items.isEmpty;
   bool get isNotEmpty => _items.isNotEmpty;
 
+  /// Speech samples waiting (gaps excluded).
+  int get speechSamples => _samples;
+
+  /// Position just after the newest queued speech. Only when not empty.
+  int get end => _items.last.end;
+
   void clear() {
     _items.clear();
     _samples = 0;
@@ -60,6 +66,19 @@ class SpeechQueue {
     return dropped;
   }
 
+  /// Whether the queued speech should go to the engine at [now] (in samples
+  /// since listening started): once [minSamples] of speech are waiting (the
+  /// segments are complete, so no sentence is cut), or after [silenceSamples]
+  /// without speech when less is waiting. [speaking]: speech in progress.
+  bool isReady({
+    required int now,
+    required bool speaking,
+    required int minSamples,
+    required int silenceSamples,
+  }) =>
+      isNotEmpty &&
+      (_samples >= minSamples || (!speaking && now - end >= silenceSamples));
+
   /// Takes the oldest segments, merged up to [maxBatchSamples]. The batch
   /// spans from the first segment's start to the last one's end; its samples
   /// are the segments separated by [mergeGapSamples] of silence.
@@ -75,8 +94,34 @@ class SpeechQueue {
     for (final p in parts) {
       _samples -= p.samples.length;
     }
-    if (parts.length == 1) return parts.first;
+    return _merge(parts);
+  }
 
+  /// Everything waiting, followed by [current] (the speech in progress),
+  /// merged like [take] but left in the queue: what the next batch will
+  /// probably say. Keeps the newest speech when it exceeds
+  /// [maxBatchSamples]. Null when there is nothing at all.
+  QueuedSpeech? preview([QueuedSpeech? current]) {
+    final all = [
+      ..._items,
+      if (current != null && current.samples.isNotEmpty) current,
+    ];
+    if (all.isEmpty) return null;
+    final parts = <QueuedSpeech>[all.removeLast()];
+    var total = parts.first.samples.length;
+    while (all.isNotEmpty &&
+        total + mergeGapSamples + all.last.samples.length <= maxBatchSamples) {
+      total += mergeGapSamples + all.last.samples.length;
+      parts.insert(0, all.removeLast());
+    }
+    return _merge(parts);
+  }
+
+  QueuedSpeech _merge(List<QueuedSpeech> parts) {
+    if (parts.length == 1) return parts.first;
+    final total =
+        parts.fold<int>(0, (n, p) => n + p.samples.length) +
+        mergeGapSamples * (parts.length - 1);
     final merged = Float32List(total); // zero-filled gaps
     var offset = 0;
     for (final p in parts) {
