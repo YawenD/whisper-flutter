@@ -51,7 +51,7 @@ dependencies:
   flutter_sound: ^9.28.0
   wav: ^1.5.0
   # Direct use in lib/bench.dart (sherpa-onnx Whisper comparison).
-  sherpa_onnx: ^1.12.15
+  sherpa_onnx: ^2.0.3
 
 dev_dependencies:
   flutter_test:
@@ -122,6 +122,9 @@ flutter:
     - assets/sherpa/parakeet-v3/
     # NVIDIA Canary 180M Flash (sherpa-onnx int8, CC-BY-4.0), benchmark only.
     - assets/sherpa/canary-180m/
+    # Kroko FR streaming Zipformer (Banafo, CC-BY-SA: credit "Kroko ASR by
+    # Banafo"), unpacked by tool/download_models.sh.
+    - assets/sherpa/kroko-fr/
     # NVIDIA multilingual FastConformer (en/de/es/fr, int8), benchmark only.
     - assets/sherpa/fc-transducer/
     - assets/sherpa/fc-ctc/
