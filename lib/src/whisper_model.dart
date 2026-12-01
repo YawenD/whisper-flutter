@@ -151,6 +151,42 @@ class SherpaOnnxTransducerModel extends WhisperModel {
       }, threads);
 }
 
+/// Streaming transducer (Zipformer2) run by sherpa-onnx's online recognizer,
+/// e.g. Kroko FR (`Kroko-FR-Community-128-L-Streaming-001`, Banafo, CC-BY-SA:
+/// credit "Kroko ASR by Banafo" in the app): `encoder.int8.onnx`,
+/// `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`, unpacked from the
+/// published `.data` file by `example/tool/download_models.sh`. Outputs
+/// punctuated, cased text; the language is the model's own.
+///
+/// Each VAD segment is decoded as a whole (no partial hypotheses kept between
+/// calls), like the offline engines. Measured on mixed French meetings
+/// (SUMM-RE, Mac CPU, server segmentation): ~32% WER at ~2% of real time, vs
+/// ~35% at ~5% for Canary-180M-Flash. ~155 MB.
+class SherpaOnnxStreamingTransducerModel extends WhisperModel {
+  const SherpaOnnxStreamingTransducerModel({
+    required this.encoder,
+    required this.decoder,
+    required this.joiner,
+    required this.tokens,
+    this.threads = 4,
+  });
+
+  final String encoder;
+  final String decoder;
+  final String joiner;
+  final String tokens;
+  final int threads;
+
+  @override
+  Future<WhisperEngineSpec> resolve() async =>
+      WhisperEngineSpec._(WhisperEngineSpec.streamingTransducerEngine, {
+        'encoder': await _sherpaFile(encoder),
+        'decoder': await _sherpaFile(decoder),
+        'joiner': await _sherpaFile(joiner),
+        'tokens': await _sherpaFile(tokens),
+      }, threads);
+}
+
 /// NVIDIA NeMo CTC model exported for sherpa-onnx: `model.int8.onnx`,
 /// `tokens.txt`. Measured: FastConformer CTC en/de/es/fr (~126 MB) ~14.5% WER
 /// at ~0.06 s per sentence on a Pixel 9a.
@@ -196,9 +232,10 @@ class WhisperEngineSpec {
   static const String canaryEngine = 'sherpa-canary';
   static const String transducerEngine = 'sherpa-transducer';
   static const String nemoCtcEngine = 'sherpa-nemo-ctc';
+  static const String streamingTransducerEngine = 'sherpa-streaming-transducer';
 
   /// One of [ggmlEngine], [sherpaWhisperEngine], [canaryEngine],
-  /// [transducerEngine], [nemoCtcEngine].
+  /// [transducerEngine], [nemoCtcEngine], [streamingTransducerEngine].
   final String engine;
   final Map<String, String> files;
   final int threads;

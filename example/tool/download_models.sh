@@ -4,6 +4,8 @@
 #   - ggml-base-q5_1.bin  : whisper.cpp, Android fallback and benchmarks
 #   - NVIDIA Canary-180M-Flash (sherpa-onnx int8): default engine on Android
 #   - NVIDIA FastConformer transducer en/de/es/fr (sherpa-onnx int8)
+#   - Kroko FR streaming Zipformer (Banafo, CC-BY-SA: credit "Kroko ASR by
+#     Banafo" in the app)
 #   - sherpa-onnx Whisper base (fp32): comparison engine
 # Pass --int8 to also fetch the Whisper base int8 exports (lib/bench.dart).
 # NVIDIA models are CC-BY-4.0: credit NVIDIA in the app.
@@ -52,5 +54,31 @@ fetch_nemo() {
 }
 fetch_nemo sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8 assets/sherpa/canary-180m
 fetch_nemo sherpa-onnx-nemo-fast-conformer-transducer-en-de-es-fr-14288-int8 assets/sherpa/fc-transducer
+
+# Kroko publishes one .data file: a sequence of (little-endian uint32 size,
+# blob) for header.json, encoder, decoder, joiner and tokens.txt.
+dest=assets/sherpa/kroko-fr
+if [ ! -f "$dest/tokens.txt" ]; then
+  echo "Downloading Kroko FR..."
+  mkdir -p "$dest"
+  tmp=$(mktemp -d)
+  curl -L --fail -o "$tmp/model.data" \
+    https://huggingface.co/Banafo/Kroko-ASR/resolve/main/Kroko-FR-Community-128-L-Streaming-001.data
+  python3 -I - "$tmp/model.data" "$dest" <<'PY'
+import struct, sys
+from pathlib import Path
+data, dest = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2])
+names = ["header.json", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
+i = 0
+for name in names:
+    (n,) = struct.unpack("<I", data[i : i + 4])
+    blob = data[i + 4 : i + 4 + n]
+    if name != "header.json":
+        (dest / name).write_bytes(blob)
+    i += 4 + n
+assert i == len(data), "unexpected Kroko .data layout"
+PY
+  rm -rf "$tmp"
+fi
 
 echo "Models ready."

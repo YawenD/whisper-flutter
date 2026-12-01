@@ -204,16 +204,11 @@ class _BenchPageState extends State<BenchPage> {
       for (final step in _benchPlan.split(',')) {
         final parts = step.trim().split(':');
         if (parts.length >= 2 && parts[1] == 'worker') {
-          // "whisper-base:worker" → the app's path: WhisperSessionWorker +
-          // sherpa-onnx engine, fp32 files of assets/sherpa/whisper-base/.
-          final size = parts.first.replaceFirst('whisper-', '');
-          final dir = 'assets/sherpa/${parts.first}';
+          // "<folder>:worker" → the app's path: WhisperSessionWorker + the
+          // sherpa-onnx engine for assets/sherpa/<folder>/ (whisper-base fp32,
+          // canary-180m, kroko-fr).
           setState(() {
-            _engineModel = SherpaOnnxWhisperModel(
-              encoder: '$dir/$size-encoder.onnx',
-              decoder: '$dir/$size-decoder.onnx',
-              tokens: '$dir/$size-tokens.txt',
-            );
+            _engineModel = _workerModel(parts.first);
             _model = 'sherpa-worker:${parts.first}';
             _runs = _benchRuns;
           });
@@ -433,6 +428,32 @@ class _BenchPageState extends State<BenchPage> {
       recognizer?.free();
       if (mounted) setState(() => _running = false);
     }
+  }
+
+  /// The plugin model for an `assets/sherpa/<folder>/` model.
+  WhisperModel _workerModel(String folder) {
+    final dir = 'assets/sherpa/$folder';
+    if (folder.startsWith('kroko')) {
+      return SherpaOnnxStreamingTransducerModel(
+        encoder: '$dir/encoder.int8.onnx',
+        decoder: '$dir/decoder.int8.onnx',
+        joiner: '$dir/joiner.int8.onnx',
+        tokens: '$dir/tokens.txt',
+      );
+    }
+    if (folder.startsWith('canary')) {
+      return SherpaOnnxCanaryModel(
+        encoder: '$dir/encoder.int8.onnx',
+        decoder: '$dir/decoder.int8.onnx',
+        tokens: '$dir/tokens.txt',
+      );
+    }
+    final size = folder.replaceFirst('whisper-', '');
+    return SherpaOnnxWhisperModel(
+      encoder: '$dir/$size-encoder.onnx',
+      decoder: '$dir/$size-decoder.onnx',
+      tokens: '$dir/$size-tokens.txt',
+    );
   }
 
   Future<Float32List> _loadClip(String asset) async {

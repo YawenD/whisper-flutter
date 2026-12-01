@@ -5,8 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_whisper_ggml/flutter_whisper_ggml.dart';
 import 'package:permission_handler/permission_handler.dart';
 
-/// Engine override: --dart-define=LIVE_ENGINE=canary|fastconformer|ggml|sherpa
+/// Engine override: --dart-define=LIVE_ENGINE=canary|kroko|fastconformer|ggml|sherpa
 ///   canary        NVIDIA Canary-180M-Flash (sherpa-onnx), ~200 MB
+///   kroko         Kroko FR streaming Zipformer (sherpa-onnx), ~155 MB
 ///   fastconformer NVIDIA multilingual FastConformer transducer, ~130 MB
 ///   ggml          whisper.cpp (LIVE_MODEL picks the ggml file)
 ///   sherpa        Whisper base exported to ONNX (LIVE_SHERPA=fp32|encint8)
@@ -42,6 +43,12 @@ WhisperModel get _whisperModel => switch (_engine) {
     decoder: 'assets/sherpa/canary-180m/decoder.int8.onnx',
     tokens: 'assets/sherpa/canary-180m/tokens.txt',
   ),
+  'kroko' => const SherpaOnnxStreamingTransducerModel(
+    encoder: 'assets/sherpa/kroko-fr/encoder.int8.onnx',
+    decoder: 'assets/sherpa/kroko-fr/decoder.int8.onnx',
+    joiner: 'assets/sherpa/kroko-fr/joiner.int8.onnx',
+    tokens: 'assets/sherpa/kroko-fr/tokens.txt',
+  ),
   'fastconformer' => const SherpaOnnxTransducerModel(
     encoder: 'assets/sherpa/fc-transducer/encoder.int8.onnx',
     decoder: 'assets/sherpa/fc-transducer/decoder.int8.onnx',
@@ -60,10 +67,12 @@ WhisperModel get _whisperModel => switch (_engine) {
 
 String get _modelLabel => switch (_engine) {
   'canary' => 'Canary-180M-Flash',
+  'kroko' => 'Kroko FR',
   'fastconformer' => 'FastConformer',
   'sherpa' => 'Whisper-ONNX base $_liveSherpa',
   _ => 'whisper.cpp $_liveModel',
 };
+
 /// Partial results cost one inference each: cheap everywhere except
 /// whisper.cpp on Android CPU (~1.5 s).
 final bool _livePartials = _livePartialsOverride.isNotEmpty

@@ -311,6 +311,8 @@ abstract class _Engine {
       case WhisperEngineSpec.transducerEngine:
       case WhisperEngineSpec.nemoCtcEngine:
         return _SherpaOnnxEngine(spec, language);
+      case WhisperEngineSpec.streamingTransducerEngine:
+        return _SherpaOnnxStreamingEngine(spec);
       default:
         throw ArgumentError('Unknown engine: ${spec.engine}');
     }
@@ -348,15 +350,12 @@ class _WhisperCppEngine implements _Engine {
   String get systemInfo => WhisperNativeFfi.instance.systemInfo;
 }
 
-/// Whisper exported to ONNX, run by sherpa-onnx (ONNX Runtime).
-class _SherpaOnnxEngine implements _Engine {
+/// The sherpa-onnx offline recognizers (Whisper ONNX, NeMo Canary, transducer
+/// and CTC), run by ONNX Runtime.
+class _SherpaOnnxEngine with _SampleBuffer implements _Engine {
   _SherpaOnnxEngine(WhisperEngineSpec spec, String language)
     : _threads = spec.threads {
-    for (final file in spec.files.values) {
-      if (!File(file).existsSync()) {
-        throw ArgumentError.value(file, 'file', 'Model file not found');
-      }
-    }
+    _checkModelFiles(spec);
     // Bindings are per isolate.
     sherpa.initBindings();
     _isNemo = spec.engine != WhisperEngineSpec.sherpaWhisperEngine;
@@ -425,32 +424,11 @@ class _SherpaOnnxEngine implements _Engine {
 
   final int _threads;
   late final sherpa.OfflineRecognizer _recognizer;
-  final List<Float32List> _chunks = [];
-  int _sampleCount = 0;
   WhisperStats? _lastStats;
 
   @override
-  void appendPcm16(Uint8List bytes) =>
-      appendFloat(convertBytesToFloat32(bytes));
-
-  @override
-  void appendFloat(Float32List samples) {
-    _chunks.add(Float32List.fromList(samples));
-    _sampleCount += samples.length;
-  }
-
-  @override
   String transcribe() {
-    if (_sampleCount == 0) {
-      throw StateError('No audio to transcribe');
-    }
-    final samples = Float32List(_sampleCount);
-    var offset = 0;
-    for (final c in _chunks) {
-      samples.setRange(offset, offset + c.length, c);
-      offset += c.length;
-    }
-
+    final samples = _takeSamples();
     final stream = _recognizer.createStream();
     try {
       stream.acceptWaveform(samples: samples, sampleRate: 16000);
@@ -458,21 +436,11 @@ class _SherpaOnnxEngine implements _Engine {
       _recognizer.decode(stream);
       watch.stop();
       final result = _recognizer.getResult(stream);
-      _lastStats = WhisperStats(
-        totalMs: watch.elapsedMicroseconds / 1000,
-        sampleMs: 0,
-        encodeMs: 0,
-        decodeMs: 0,
-        batchdMs: 0,
-        promptMs: 0,
-        sampleCount: _sampleCount,
-        threadCount: _threads,
-        audioCtx: 0,
+      _lastStats = _sherpaStats(
+        watch,
+        sampleCount: samples.length,
+        threads: _threads,
         tokenCount: result.tokens.length,
-        // Not exposed by sherpa-onnx: neutral values, so the no-speech rule
-        // of HallucinationFilter never fires for this engine.
-        noSpeechProb: 0,
-        avgLogprob: 0,
       );
       final text = result.text.trim();
       return _isNemo ? normalizeNemoText(text) : text;
@@ -491,9 +459,83 @@ class _SherpaOnnxEngine implements _Engine {
   }
 
   @override
-  void reset() {
-    _chunks.clear();
-    _sampleCount = 0;
+  void dispose() {
+    reset();
+    _recognizer.free();
+  }
+
+  @override
+  String get systemInfo => 'sherpa-onnx (ONNX Runtime, CPU, $_threads threads)';
+}
+
+/// A streaming transducer (Kroko Zipformer2...) run by sherpa-onnx's online
+/// recognizer on whole segments: the segment, then silence so the model's
+/// look-ahead reaches its last words, then end of input.
+class _SherpaOnnxStreamingEngine with _SampleBuffer implements _Engine {
+  _SherpaOnnxStreamingEngine(WhisperEngineSpec spec) : _threads = spec.threads {
+    _checkModelFiles(spec);
+    final f = spec.files;
+    // Bindings are per isolate.
+    sherpa.initBindings();
+    _recognizer = sherpa.OnlineRecognizer(
+      sherpa.OnlineRecognizerConfig(
+        model: sherpa.OnlineModelConfig(
+          transducer: sherpa.OnlineTransducerModelConfig(
+            encoder: f['encoder']!,
+            decoder: f['decoder']!,
+            joiner: f['joiner']!,
+          ),
+          tokens: f['tokens']!,
+          numThreads: _threads,
+          debug: false,
+        ),
+        // Segments are cut by the VAD: never split one at a pause.
+        enableEndpoint: false,
+      ),
+    );
+  }
+
+  /// Silence appended to each segment: Kroko emits its last words up to
+  /// ~3 s late. Measured on short French commands: 9.8% WER with 2 s, 7.2%
+  /// from 3 s on (no gain beyond, ~+10% compute per extra second).
+  static final Float32List _tailPadding = Float32List(3 * 16000);
+
+  final int _threads;
+  late final sherpa.OnlineRecognizer _recognizer;
+  WhisperStats? _lastStats;
+
+  @override
+  String transcribe() {
+    final samples = _takeSamples();
+    final stream = _recognizer.createStream();
+    try {
+      final watch = Stopwatch()..start();
+      stream.acceptWaveform(samples: samples, sampleRate: 16000);
+      stream.acceptWaveform(samples: _tailPadding, sampleRate: 16000);
+      stream.inputFinished();
+      while (_recognizer.isReady(stream)) {
+        _recognizer.decode(stream);
+      }
+      final result = _recognizer.getResult(stream);
+      watch.stop();
+      _lastStats = _sherpaStats(
+        watch,
+        sampleCount: samples.length,
+        threads: _threads,
+        tokenCount: result.tokens.length,
+      );
+      return result.text.trim();
+    } finally {
+      stream.free();
+    }
+  }
+
+  @override
+  WhisperStats? get lastStats => _lastStats;
+
+  @override
+  void configure(WhisperDecodingOptions options) {
+    // Prompt, audio context, fallback: Whisper options, nothing to apply.
   }
 
   @override
@@ -503,8 +545,74 @@ class _SherpaOnnxEngine implements _Engine {
   }
 
   @override
-  String get systemInfo => 'sherpa-onnx (ONNX Runtime, CPU, $_threads threads)';
+  String get systemInfo =>
+      'sherpa-onnx streaming (ONNX Runtime, CPU, $_threads threads)';
 }
+
+/// The audio appended since the last [reset], for the sherpa-onnx engines.
+mixin _SampleBuffer {
+  final List<Float32List> _chunks = [];
+  int _sampleCount = 0;
+
+  void appendPcm16(Uint8List bytes) =>
+      appendFloat(convertBytesToFloat32(bytes));
+
+  void appendFloat(Float32List samples) {
+    _chunks.add(Float32List.fromList(samples));
+    _sampleCount += samples.length;
+  }
+
+  /// All the appended audio in one list (kept: [reset] clears it).
+  Float32List _takeSamples() {
+    if (_sampleCount == 0) {
+      throw StateError('No audio to transcribe');
+    }
+    final samples = Float32List(_sampleCount);
+    var offset = 0;
+    for (final c in _chunks) {
+      samples.setRange(offset, offset + c.length, c);
+      offset += c.length;
+    }
+    return samples;
+  }
+
+  void reset() {
+    _chunks.clear();
+    _sampleCount = 0;
+  }
+}
+
+/// A clear error instead of a native crash when a model file is missing.
+void _checkModelFiles(WhisperEngineSpec spec) {
+  for (final file in spec.files.values) {
+    if (!File(file).existsSync()) {
+      throw ArgumentError.value(file, 'file', 'Model file not found');
+    }
+  }
+}
+
+/// sherpa-onnx gives no per-stage timings, no-speech probability nor log
+/// probabilities: neutral values, so the no-speech rule of HallucinationFilter
+/// never fires for these engines.
+WhisperStats _sherpaStats(
+  Stopwatch watch, {
+  required int sampleCount,
+  required int threads,
+  required int tokenCount,
+}) => WhisperStats(
+  totalMs: watch.elapsedMicroseconds / 1000,
+  sampleMs: 0,
+  encodeMs: 0,
+  decodeMs: 0,
+  batchdMs: 0,
+  promptMs: 0,
+  sampleCount: sampleCount,
+  threadCount: threads,
+  audioCtx: 0,
+  tokenCount: tokenCount,
+  noSpeechProb: 0,
+  avgLogprob: 0,
+);
 
 /// NeMo tokenizers emit hyphenated words with spaces around the hyphen
 /// ("Rappelle - moi", "va - t - il"): glue them back.
